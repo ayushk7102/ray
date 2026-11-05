@@ -36,6 +36,9 @@ from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
+from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    LineageReconstructionMixin,
+)
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.operators.output_splitter import OutputSplitter
 from ray.data._internal.execution.resource_manager import (
@@ -186,6 +189,19 @@ def _disable_data_reconstruction_if_unsupported(
     return False
 
 
+def _mark_external_consumer_producer(dag: PhysicalOperator) -> None:
+    """Mark the operator whose outputs leave the executor to external consumer
+    tasks, so its reconstructed outputs aren't released to an operator.
+
+    Args:
+        dag: The physical plan's output operator.
+    """
+    producer = dag.input_dependencies[0] if isinstance(dag, OutputSplitter) else dag
+    # A producer that isn't lineage-tracked runs no tasks to reconstruct.
+    if isinstance(producer, LineageReconstructionMixin):
+        producer.set_has_external_consumer()
+
+
 class StreamingExecutor(Executor, threading.Thread):
     """A streaming Dataset executor.
 
@@ -221,6 +237,7 @@ class StreamingExecutor(Executor, threading.Thread):
         self._output_node: Optional[Tuple[PhysicalOperator, OpState]] = None
         self._backpressure_policies: List[BackpressurePolicy] = []
         self._op_schema: Dict[PhysicalOperator, Schema] = {}
+        self._lineage_tracker: Optional[LineageTracker] = None
 
         self._dataset_id = dataset_id
         # Set by IssueDetectionExecutionCallback when issue detection is registered;
@@ -268,6 +285,12 @@ class StreamingExecutor(Executor, threading.Thread):
     def issue_detector_manager(self) -> Optional["IssueDetectorManager"]:
         """The issue detector manager, or None if issue detection isn't registered."""
         return self._issue_detector_manager
+
+    @property
+    def ray_data_reconstruction_enabled(self) -> bool:
+        """Whether this execution runs Ray Data lineage reconstruction: the
+        context requested it and the DAG supports it. False before ``execute``."""
+        return self._lineage_tracker is not None
 
     def execute(
         self,
@@ -327,6 +350,8 @@ class StreamingExecutor(Executor, threading.Thread):
             )
         ):
             self._lineage_tracker = LineageTracker()
+            if self._external_consumer_tasks is not None:
+                _mark_external_consumer_producer(dag)
         self._block_ref_counter = BlockRefCounter()
         self._topology = build_streaming_topology(
             dag, self._options, self._block_ref_counter, self._lineage_tracker
@@ -944,7 +969,9 @@ class _ClosingIterator(OutputIterator):
             op, state = self._executor._output_node
             bundle = state.get_output_blocking(output_split_idx)
             if self._executor._external_consumer_tasks is not None:
-                self._executor._external_consumer_tasks.on_output_taken(bundle)
+                self._executor._external_consumer_tasks.on_output_taken(
+                    bundle, output_split_idx
+                )
 
             # Update progress-bars
             if self._executor._progress_manager:

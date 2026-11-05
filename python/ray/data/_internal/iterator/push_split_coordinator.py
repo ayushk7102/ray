@@ -43,7 +43,7 @@ Overview::
     +--------------------------------------------------+
 
 This module holds the coordinator; the consumer side lives in
-``push_based_split_iterator.py``.
+``push_split_iterator.py``.
 
 In the next PRs: stats/metrics export, locality-aware pushing, mid-epoch
 consumer replacement.
@@ -72,6 +72,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 BLOCKED_CLIENT_WARN_TIMEOUT = 30
+
+# Identifies one split's receive state (its ``_PushReceiver``) inside the
+# consumer actor's process: "<coordinator actor id hex>:<split index>". The
+# consumer's PushBasedDataIterator builds it and registers it with the
+# coordinator, which sends it with every delivery.
+ReceiverKey = str
 
 # PROTOTYPE knob: 0 restores #66466's fire-and-forget pushes, for measuring
 # the cost of tracking them.
@@ -290,8 +296,9 @@ class PushSplitCoordinator:
         # fails for every split, as SplitCoordinator does.
         self._teardown_error: Optional[Exception] = None
 
-        # split_idx -> (handle, key); see register().
-        self._consumers: Dict[int, Tuple[ray.actor.ActorHandle, str]] = {}
+        # split_idx -> (consumer actor handle, receiver key); see
+        # register_consumer().
+        self._consumers: Dict[int, Tuple[ray.actor.ActorHandle, ReceiverKey]] = {}
         self._pusher_threads: List[threading.Thread] = []
         self._pusher_stop_events: Dict[int, threading.Event] = {}
         # PROTOTYPE: where each push is reported as an external task.
@@ -320,16 +327,18 @@ class PushSplitCoordinator:
     # Control plane (actor tasks).
     # ------------------------------------------------------------------
 
-    def register(
+    def register_consumer(
         self,
         split_idx: int,
         consumer: ray.actor.ActorHandle,
-        key: str,
+        key: ReceiverKey,
     ) -> None:
         """Register the consumer actor for a split (called once per epoch;
         re-registering is fine). The actor class must mix in
         ``PushSplitReceiverMixin``."""
         self._check_split_idx(split_idx)
+        # Without the mixin, deliveries and error reports can't reach the
+        # consumer, which would wait forever; fail fast instead.
         if not hasattr(consumer, "_push_split_deliver"):
             raise ValueError(
                 f"The consumer actor for split {split_idx} does not expose "
@@ -433,8 +442,6 @@ class PushSplitCoordinator:
         }
 
     def shutdown_executor(self):
-        # Stop the pushers first, so ones woken by the shutdown exit instead
-        # of sending end-of-epoch or errors to consumers that may be gone.
         with self._lock:
             stop_events = list(self._pusher_stop_events.values())
             executor = self._current_executor
@@ -565,11 +572,6 @@ class PushSplitCoordinator:
                 try:
                     if self._teardown_error is not None:
                         raise self._teardown_error
-                    if len(self._consumers) != self._n:
-                        raise RuntimeError(
-                            f"Expected {self._n} registered consumers, got "
-                            f"{len(self._consumers)}."
-                        )
                     ds = self._base_dataset
                     self._current_executor = ds._create_executor()
                     self._external_consumer_tasks = (
@@ -635,40 +637,10 @@ class PushSplitCoordinator:
             thread.start()
             self._pusher_threads.append(thread)
 
-    def _make_consumer_ops(self, epoch_id: int, split_idx: int):
-        """Build (push_block, push_eof, push_error) targeting the consumer's
-        PushSplitReceiverMixin methods."""
-        consumer, key = self._consumers[split_idx]
-
-        def push_block(seq, entry, size_bytes, num_rows) -> ray.ObjectRef:
-            # entry.ref is a top-level arg, so Ray resolves it and the
-            # consumer receives the Block by value — no ObjectRef crosses
-            # the wire, and the executor can free the block once delivered.
-            # The return ref resolves once the block is delivered, or raises
-            # if its input was lost.
-            return consumer._push_split_deliver.remote(
-                key, epoch_id, seq, _BlockPush(size_bytes, num_rows), entry.ref
-            )
-
-        def push_eof(seq):
-            consumer._push_split_deliver.remote(
-                key, epoch_id, seq, _EndOfEpoch(epoch_id)
-            )
-
-        def push_error(error):
-            consumer._push_split_deliver_error.remote(key, epoch_id, error)
-
-        def push_lost(seq):
-            consumer._push_split_deliver.remote(key, epoch_id, seq, _LostBlock())
-
-        return push_block, push_eof, push_error, push_lost
-
     def _pusher_loop(
         self, epoch_id: int, split_idx: int, stop: threading.Event
     ) -> None:
-        push_block, push_eof, push_error, _ = self._make_consumer_ops(
-            epoch_id, split_idx
-        )
+        consumer, key = self._consumers[split_idx]
         output_iterator = self._output_iterator
         assert output_iterator is not None
         external_tasks = self._external_consumer_tasks
@@ -714,7 +686,14 @@ class PushSplitCoordinator:
                         external_task = external_tasks.submit(
                             entry.ref, bundle.reconstruction_stamp
                         )
-                    push_ref = push_block(seq, entry, size_bytes, num_rows)
+                    # entry.ref is a top-level arg, so Ray resolves it and
+                    # the consumer receives the Block by value — no
+                    # ObjectRef crosses the wire. The return ref resolves
+                    # once the block is delivered, or raises if its input
+                    # was lost.
+                    push_ref = consumer._push_split_deliver.remote(
+                        key, epoch_id, seq, _BlockPush(size_bytes, num_rows), entry.ref
+                    )
                     if external_tasks is not None:
                         pending_push_q.put(
                             (
@@ -741,16 +720,20 @@ class PushSplitCoordinator:
                 )
                 # EOF is sequenced too, so it cannot overtake blocks that
                 # are still fetching their args.
-                push_eof(seq)
+                consumer._push_split_deliver.remote(
+                    key, epoch_id, seq, _EndOfEpoch(epoch_id)
+                )
             return
         except Exception as e:
             if not stop.is_set():
                 logger.warning(f"Split {split_idx} epoch {epoch_id} pusher failed: {e}")
                 try:
-                    push_error(_ExecutorError(e))
+                    error = _ExecutorError(e)
+                    consumer._push_split_deliver_error.remote(key, epoch_id, error)
                 except Exception:
                     # e.g. unpicklable exception.
-                    push_error(_ExecutorError(RuntimeError(repr(e))))
+                    error = _ExecutorError(RuntimeError(repr(e)))
+                    consumer._push_split_deliver_error.remote(key, epoch_id, error)
             return
 
     def _watcher_loop(
@@ -775,7 +758,6 @@ class PushSplitCoordinator:
         """
         from ray.exceptions import ObjectLostError, RayTaskError
 
-        consumer_ops = {i: self._make_consumer_ops(epoch_id, i) for i in range(self._n)}
         pending_pushes: Dict[ray.ObjectRef, _PendingPush] = {}
         while True:
             # Block on the queue only when idle. While pushes are pending, don't
@@ -820,8 +802,13 @@ class PushSplitCoordinator:
                     self._flows[push.split_idx].record_loss(
                         push.num_rows, push.size_bytes, push.block_ref
                     )
-                    push_lost = consumer_ops[push.split_idx][3]
-                    push_lost(push.seq)
+                    # Fill the lost block's seq so the receiver's reorder buffer
+                    # doesn't wait on it. The re-produced block arrives later
+                    # under a new seq.
+                    consumer, key = self._consumers[push.split_idx]
+                    consumer._push_split_deliver.remote(
+                        key, epoch_id, push.seq, _LostBlock()
+                    )
                     external_tasks.report_lost_input(push.external_task, lost)
                 except Exception:
                     logger.warning(

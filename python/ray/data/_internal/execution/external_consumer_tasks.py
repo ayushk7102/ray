@@ -28,7 +28,7 @@ path is unchanged.
 
 import itertools
 import threading
-from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple
 
 from ray.data._internal.execution.interfaces import RefBundle
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
@@ -48,7 +48,8 @@ class ExternalTaskLostInput(NamedTuple):
     executor."""
 
     lineage_task_id: str
-    reconstruction_plan_id: Optional[str]
+    # The plans the task served, or empty for a fresh task.
+    reconstruction_plan_ids: FrozenSet[str]
     error: ObjectLostError
 
 
@@ -64,8 +65,8 @@ class ExternalConsumerTasks:
         self._lock = threading.Lock()
         self._next_handle = itertools.count()
         # Blocks the executor handed out that no external task was submitted
-        # for yet.
-        self._outputs_awaiting_submission: Set[ObjectRef] = set()
+        # for yet, mapped to the output split that took them.
+        self._outputs_awaiting_submission: Dict[ObjectRef, Optional[int]] = {}
         # Reports not yet registered. A task is always submitted before it can
         # complete, lose its input, or be abandoned, so registering every submission of a
         # drain before any outcome keeps them in order.
@@ -80,27 +81,36 @@ class ExternalConsumerTasks:
         # Output splits whose consumer stopped early.
         self._finished_splits: Set[int] = set()
 
-        # Executor thread only. The lineage task and reconstruction plan each
+        # Executor thread only. The lineage task and reconstruction plans each
         # registered external task runs as.
-        self._lineage_ids: Dict[ExternalTaskHandle, Tuple[str, Optional[str]]] = {}
+        self._lineage_ids: Dict[ExternalTaskHandle, Tuple[str, FrozenSet[str]]] = {}
         # Executor thread only. Lost inputs set aside by `update_lineage` for
         # `pop_lost_inputs`.
         self._lost_inputs_to_pop: List[ExternalTaskLostInput] = []
 
-    def on_output_taken(self, bundle: RefBundle) -> None:
+    def on_output_taken(
+        self, bundle: RefBundle, output_split_idx: Optional[int] = None
+    ) -> None:
         """Called by the executor when an external consumer takes an output.
 
         Keeps the executor alive until an external task is submitted for each
-        of the output's blocks.
+        of the output's blocks, or until the split that took it finishes.
+
+        Args:
+            bundle: The output taken.
+            output_split_idx: The output split that took it, if the executor's
+                output is split.
         """
         # A re-produced bundle is the whole input of the one external task that
         # retries the failed one. More blocks would make several tasks claim
         # its lineage task.
         assert bundle.reconstruction_stamp is None or len(bundle.blocks) == 1, bundle
         with self._lock:
-            self._outputs_awaiting_submission.update(
-                entry.ref for entry in bundle.blocks
-            )
+            # A split that already finished never submits a task for it.
+            if output_split_idx in self._finished_splits:
+                return
+            for entry in bundle.blocks:
+                self._outputs_awaiting_submission[entry.ref] = output_split_idx
 
     def submit(
         self, block_ref: ObjectRef, stamp: Optional[ReconstructionStamp]
@@ -118,7 +128,9 @@ class ExternalConsumerTasks:
             A handle to report the task's outcome with.
         """
         with self._lock:
-            self._outputs_awaiting_submission.remove(block_ref)
+            # Already dropped if its split finished while the task was being
+            # submitted.
+            self._outputs_awaiting_submission.pop(block_ref, None)
             handle = next(self._next_handle)
             self._submitted.append((handle, block_ref, stamp))
             self._num_unresolved += 1
@@ -161,6 +173,13 @@ class ExternalConsumerTasks:
         """
         with self._lock:
             self._finished_splits.add(output_split_idx)
+            # Its consumer stopped, so the outputs it took but never submitted a
+            # task for won't be consumed.
+            self._outputs_awaiting_submission = {
+                block_ref: split_idx
+                for block_ref, split_idx in self._outputs_awaiting_submission.items()
+                if split_idx != output_split_idx
+            }
 
     def finished_splits(self) -> Set[int]:
         with self._lock:
@@ -200,20 +219,32 @@ class ExternalConsumerTasks:
 
         for handle, block_ref, stamp in submitted:
             if stamp is not None:
-                lineage_ids = (stamp.lineage_task_id, stamp.reconstruction_plan_id)
+                lineage_task_id = stamp.lineage_task_id
+                plan_ids = stamp.reconstruction_plan_ids
             else:
-                lineage_ids = (f"consumer:{handle}", None)
-            self._lineage_ids[handle] = lineage_ids
+                lineage_task_id, plan_ids = f"consumer:{handle}", frozenset()
+            self._lineage_ids[handle] = (lineage_task_id, plan_ids)
             if lineage_tracker is not None:
                 dependencies = lineage_tracker.resolve_dependencies([block_ref.hex()])
-                lineage_tracker.register_task_submission(
-                    lineage_ids[0], dependencies, lineage_ids[1]
-                )
+                if plan_ids:
+                    for plan_id in sorted(plan_ids):
+                        lineage_tracker.register_task_submission(
+                            lineage_task_id, dependencies, plan_id
+                        )
+                else:
+                    lineage_tracker.register_task_submission(
+                        lineage_task_id, dependencies
+                    )
 
         for handle in completed:
-            lineage_task_id, plan_id = self._lineage_ids.pop(handle)
-            if lineage_tracker is not None:
-                lineage_tracker.register_task_complete(lineage_task_id, plan_id)
+            lineage_task_id, plan_ids = self._lineage_ids.pop(handle)
+            if lineage_tracker is None:
+                continue
+            if plan_ids:
+                for plan_id in sorted(plan_ids):
+                    lineage_tracker.register_task_complete(lineage_task_id, plan_id)
+            else:
+                lineage_tracker.register_task_complete(lineage_task_id)
 
         for handle in abandoned:
             del self._lineage_ids[handle]
